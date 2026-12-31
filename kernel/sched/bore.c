@@ -14,8 +14,8 @@ DEFINE_STATIC_KEY_TRUE(sched_bore_enabled);
 u32 __read_mostly sched_burst_inherit_type = 2;
 u32 __read_mostly sched_burst_smoothness = 1;
 u32 __read_mostly sched_burst_penalty_offset = 24;
-u32 __read_mostly sched_burst_penalty_scale = 1280;
-u32 __read_mostly sched_burst_cache_lifetime = 60000000;
+u32 __read_mostly sched_burst_penalty_scale = 1536;
+u32 __read_mostly sched_burst_cache_lifetime = 75000000;
 
 #define BORE_MAX_PENALTY ((40U << 8) - 1)
 
@@ -49,11 +49,9 @@ static u32 calc_burst_penalty(u64 burst_time)
 
 static u32 binary_smooth(u32 new, u32 old)
 {
-	s32 inc = (s32)new - (s32)old;
-
-	if (inc >= 0)
-		return old + ((u32)inc >> sched_burst_smoothness);
-	return new;
+	if (new <= old)
+		return new;
+	return old + DIV_ROUND_UP(new - old, 1U << sched_burst_smoothness);
 }
 
 static void bore_set_penalty(struct task_struct *p)

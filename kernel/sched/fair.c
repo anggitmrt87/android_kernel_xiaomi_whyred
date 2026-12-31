@@ -6102,7 +6102,9 @@ static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 	if (task_sleep) {
 		if (rq->curr == p)
 			update_curr(cfs_rq_of(&p->se));
-		restart_burst_bore(p);
+		/* An uninterruptible wait does not end the burst, I/O does */
+		if (p->in_iowait || !(p->state & TASK_UNINTERRUPTIBLE))
+			restart_burst_bore(p);
 	}
 
 	util_est_dequeue(&rq->cfs, p);
