@@ -9,6 +9,7 @@ extern u32 sched_burst_smoothness;
 extern u32 sched_burst_penalty_offset;
 extern u32 sched_burst_penalty_scale;
 extern u32 sched_burst_cache_lifetime;
+extern u32 sched_credit_cap_us;
 DECLARE_STATIC_KEY_TRUE(sched_bore_enabled);
 
 void sched_init_bore(void);

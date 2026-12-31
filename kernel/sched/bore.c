@@ -16,6 +16,7 @@ u32 __read_mostly sched_burst_smoothness = 1;
 u32 __read_mostly sched_burst_penalty_offset = 24;
 u32 __read_mostly sched_burst_penalty_scale = 1536;
 u32 __read_mostly sched_burst_cache_lifetime = 75000000;
+u32 __read_mostly sched_credit_cap_us = 16000;
 
 #define BORE_MAX_PENALTY ((40U << 8) - 1)
 
@@ -284,6 +285,9 @@ static int sched_bore_sysctl(struct ctl_table *table, int write,
 static int bore_three = 3;
 static int bore_sixfour = 64;
 static int bore_12bit = 4095;
+#ifdef CONFIG_SCHED_EEVDF
+static int bore_million = 1000000;
+#endif
 
 static struct ctl_table sched_bore_table[] = {
 	{
@@ -338,6 +342,17 @@ static struct ctl_table sched_bore_table[] = {
 		.mode		= 0644,
 		.proc_handler	= proc_dointvec,
 	},
+#ifdef CONFIG_SCHED_EEVDF
+	{
+		.procname	= "sched_credit_cap_us",
+		.data		= &sched_credit_cap_us,
+		.maxlen		= sizeof(u32),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &bore_zero,
+		.extra2		= &bore_million,
+	},
+#endif
 	{ }
 };
 

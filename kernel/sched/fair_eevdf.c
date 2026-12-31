@@ -193,6 +193,24 @@ static void eevdf_place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se,
 	}
 }
 
+/* Pay back part of the sleep as an earlier deadline */
+static void eevdf_sleep_credit(struct cfs_rq *cfs_rq, struct sched_entity *se)
+{
+#ifdef CONFIG_SCHED_BORE
+	u64 credit;
+
+	if (!entity_is_task(se) || !task_of(se)->bore.credit_sleep)
+		return;
+	credit = rq_clock(rq_of(cfs_rq)) - task_of(se)->bore.credit_sleep;
+	if ((s64)credit <= 0)
+		return;
+	task_of(se)->bore.credit_sleep = 0;
+	credit = min_t(u64, credit, (u64)sched_credit_cap_us * NSEC_PER_USEC);
+	if (se->deadline > credit)
+		se->deadline -= credit;
+#endif
+}
+
 /* Extra placement for wakeups, on top of eevdf_place_entity() */
 static void eevdf_place_wakeup(struct cfs_rq *cfs_rq, struct sched_entity *se)
 {
@@ -204,11 +222,12 @@ static void eevdf_place_wakeup(struct cfs_rq *cfs_rq, struct sched_entity *se)
 	/* A futex waiter is due at once, so that it can release others */
 	if (eevdf_futex_waiter(se)) {
 		se->deadline = se->vruntime;
-		return;
+	} else {
+		vslice = calc_delta_fair(se->slice, se) >> 1;
+		se->deadline = se->vruntime + max_t(u64, vslice, 1);
 	}
 
-	vslice = calc_delta_fair(se->slice, se) >> 1;
-	se->deadline = se->vruntime + max_t(u64, vslice, 1);
+	eevdf_sleep_credit(cfs_rq, se);
 }
 
 static void clear_buddies(struct cfs_rq *cfs_rq, struct sched_entity *se);
