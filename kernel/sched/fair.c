@@ -802,6 +802,17 @@ static inline u64 calc_delta_fair(u64 delta, struct sched_entity *se)
 	return delta;
 }
 
+/*
+ * Charge 1.25x more per score point. Entry NICE_WIDTH / 2 is nice 0,
+ * which is 1.0 after the shift; entries below it would reward a burst.
+ */
+static inline u64 bore_penalize(u64 delta, u8 score)
+{
+	u32 idx = min_t(u32, NICE_WIDTH / 2 + score, NICE_WIDTH - 1);
+
+	return mul_u64_u32_shr(delta, sched_prio_to_wmult[idx], 22);
+}
+
 static inline u64 calc_delta_fair_bore(u64 delta, struct sched_entity *se)
 {
 	u8 score;
@@ -811,7 +822,7 @@ static inline u64 calc_delta_fair_bore(u64 delta, struct sched_entity *se)
 		return delta;
 	score = bore_apply_score(task_of(se));
 	if (score)
-		delta = mul_u64_u32_shr(delta, sched_prio_to_wmult[score], 22);
+		delta = bore_penalize(delta, score);
 	return delta;
 }
 
@@ -8799,7 +8810,7 @@ static void bore_wakeup_backstep(s64 *vdiff, struct sched_entity *se)
 		return;
 
 	delta_exec = se->sum_exec_runtime - se->prev_sum_exec_runtime;
-	scaled = mul_u64_u32_shr(delta_exec, sched_prio_to_wmult[score], 22);
+	scaled = bore_penalize(delta_exec, score);
 	*vdiff += (s64)delta_exec - (s64)scaled;
 }
 
