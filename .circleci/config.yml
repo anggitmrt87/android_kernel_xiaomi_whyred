@@ -1,0 +1,636 @@
+version: 2.1
+
+# ═══════════════════════════════════════════════════════════════════
+#  Manual build with Neutron clang (clang + lld + Polly, LLVM=1).
+#  Produces a flashable AnyKernel3 zip and the raw Image.gz-dtb.
+#  Converted from GitHub Actions → CircleCI.
+#
+#  How to trigger:
+#    • CircleCI UI: "Trigger Pipeline" → isi pipeline parameters
+#    • API:
+#        curl -X POST https://circleci.com/api/v2/project/gh/OWNER/REPO/pipeline \
+#          -H "Circle-Token: $CIRCLECI_TOKEN" \
+#          -H "Content-Type: application/json" \
+#          -d '{
+#                "branch": "master",
+#                "parameters": {
+#                  "defconfig": "bouquet-perf",
+#                  "lto": "defconfig",
+#                  "neutron_tag": "06092026",
+#                  "clean_localversion": true,
+#                  "release": true
+#                }
+#              }'
+#
+#  Required env (Project Settings → Environment Variables, atau context "gh-release"):
+#    • GH_TOKEN  → Personal Access Token dengan scope `repo` untuk publish release.
+#                  Kosongkan / set release=false kalau tidak mau publish.
+#
+#  Semua timestamp (log, tag, release notes) dalam WIB (Asia/Jakarta).
+# ═══════════════════════════════════════════════════════════════════
+
+parameters:
+  defconfig:
+    type: enum
+    enum:
+      - bouquet-perf
+      - tulip-perf
+      - whyred-perf
+      - lavender-perf
+      - wayne-perf
+      - wayne-old-perf
+      - wayne-oss-perf
+    default: bouquet-perf
+  lto:
+    type: enum
+    enum:
+      - defconfig
+      - thin
+      - none
+    default: defconfig
+  neutron_tag:
+    type: string
+    default: "06092026"
+  clean_localversion:
+    type: boolean
+    default: true
+  release:
+    type: boolean
+    default: true
+
+executors:
+  kernel-builder:
+    machine:
+      image: ubuntu-2404:current
+    # large = 4 vCPU / 8GB. Bump ke `xlarge` (8 vCPU / 16GB) kalau full LTO OOM.
+    resource_class: large
+    environment:
+      TZ: Asia/Jakarta
+      KARGS: >-
+        ARCH=arm64 LLVM=1 LLVM_IAS=1
+        CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm
+        OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
+        CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+        CLANG_TRIPLE=aarch64-linux-gnu-
+        HOSTCC=gcc HOSTCXX=g++
+
+jobs:
+  build:
+    executor: kernel-builder
+    steps:
+      # ─────────────────────────────────────────────────────────────
+      #  📥 CHECKOUT
+      # ─────────────────────────────────────────────────────────────
+      - checkout
+
+      - run:
+          name: "📥 Checkout submodules (KernelSU, etc.)"
+          command: |
+            set -euo pipefail
+            git submodule sync --recursive
+            git submodule update --init --recursive
+
+      - run:
+          name: "🧬 Unshallow KernelSU"
+          # BakaSU derives its version code from the submodule commit count,
+          # so a shallow submodule would produce a wrong (too low) version.
+          command: |
+            set -euo pipefail
+            echo "╔═══════════════════════════════════════════════════════════════╗"
+            echo "║  🧬  UNSHALLOWING KERNELSU SUBMODULE                          ║"
+            echo "╚═══════════════════════════════════════════════════════════════╝"
+            if [ "$(git -C KernelSU rev-parse --is-shallow-repository)" = "true" ]; then
+              git -C KernelSU fetch --unshallow --tags
+              echo "  ✅ Submodule was shallow — unshallowed."
+            else
+              echo "  ℹ️  Submodule already full history — nothing to do."
+            fi
+            echo "  📊 BakaSU commits : $(git -C KernelSU rev-list --count HEAD)"
+            echo "  🔖 BakaSU HEAD    : $(git -C KernelSU rev-parse --short HEAD)"
+
+      # ─────────────────────────────────────────────────────────────
+      #  💾 DISK & SWAP
+      # ─────────────────────────────────────────────────────────────
+      - run:
+          name: "💾 Free disk space and add swap"
+          command: |
+            set -euxo pipefail
+            echo "╔═══════════════════════════════════════════════════════════════╗"
+            echo "║  💾  PREPARING DISK & SWAP                                    ║"
+            echo "╚═══════════════════════════════════════════════════════════════╝"
+            echo "  📊 Before :"
+            df -h / | sed 's/^/    /'
+            echo ""
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+            sudo swapoff -a || true
+            sudo fallocate -l 8G /mnt/kernel.swap
+            sudo chmod 600 /mnt/kernel.swap
+            sudo mkswap /mnt/kernel.swap
+            sudo swapon /mnt/kernel.swap
+            echo ""
+            echo "  📊 After :"
+            free -h | sed 's/^/    /'
+            df -h / | sed 's/^/    /'
+            echo "  ✅ Disk & swap ready."
+
+      # ─────────────────────────────────────────────────────────────
+      #  📦 DEPENDENCIES
+      # ─────────────────────────────────────────────────────────────
+      - run:
+          name: "📦 Install build dependencies"
+          command: |
+            set -euxo pipefail
+            echo "╔═══════════════════════════════════════════════════════════════╗"
+            echo "║  📦  INSTALLING BUILD DEPENDENCIES                            ║"
+            echo "╚═══════════════════════════════════════════════════════════════╝"
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends \
+              bc bison flex libssl-dev libelf-dev cpio zip zstd lz4 xz-utils \
+              patchelf python3 curl ca-certificates make gcc g++
+            echo "  ✅ Dependencies installed."
+
+      # ─────────────────────────────────────────────────────────────
+      #  🧬 NEUTRON CLANG
+      # ─────────────────────────────────────────────────────────────
+      - run:
+          name: "🧬 Install Neutron clang"
+          command: |
+            set -euo pipefail
+            NEUTRON_TAG="<< pipeline.parameters.neutron_tag >>"
+            echo "╔═══════════════════════════════════════════════════════════════╗"
+            echo "║  🧬  INSTALLING NEUTRON CLANG TOOLCHAIN                       ║"
+            echo "╚═══════════════════════════════════════════════════════════════╝"
+            echo "  🏷️  Tag : ${NEUTRON_TAG:-<latest>}"
+            if ! [[ "$NEUTRON_TAG" =~ ^[A-Za-z0-9._-]*$ ]]; then
+              echo "  ❌ invalid neutron_tag" >&2; exit 1
+            fi
+            mkdir -p "$HOME/toolchains/neutron-clang"
+            cd "$HOME/toolchains/neutron-clang"
+            # pinned commit: a moving branch would run whatever it contains at build time
+            curl -fsSLo antman https://raw.githubusercontent.com/Neutron-Toolchains/antman/0b32c45e3ad83a953b4bc3fd2feb4ad3cc87c1e8/antman
+            chmod +x antman
+            if [ -n "$NEUTRON_TAG" ]; then ./antman -S="$NEUTRON_TAG"; else ./antman -S; fi
+            # Older runner glibc/libstdc++ than the toolchain was built with:
+            if ! ./bin/clang --version >/dev/null 2>&1; then
+              echo "  🔧 Patching glibc compatibility…"
+              ./antman --patch=glibc
+            fi
+            echo ""
+            echo "  ✅ Clang ready:"
+            ./bin/clang --version | head -1 | sed 's/^/    /'
+            echo "export PATH=\"$HOME/toolchains/neutron-clang/bin:\$PATH\"" >> "$BASH_ENV"
+
+      # ─────────────────────────────────────────────────────────────
+      #  🎨 BANNER
+      # ─────────────────────────────────────────────────────────────
+      - run:
+          name: "🎨 Banner"
+          command: |
+            cat \<<'BANNER'
+            ╔═══════════════════════════════════════════════════════════════════════════╗
+            ║                                                                           ║
+            ║    ███╗   ███╗  ·  ██████╗  ·  ████████╗                                   ║
+            ║    ████╗ ████║  ·  ██╔══██╗ ·     ██╔══╝                                   ║
+            ║    ██╔████╔██║  ·  ██████╔╝ ·     ██║                                      ║
+            ║    ██║╚██╔╝██║  ·  ██╔══██╗ ·     ██║                                      ║
+            ║    ██║ ╚═╝ ██║  ·  ██║  ██║ ·     ██║                                      ║
+            ║    ╚═╝     ╚═╝  ·  ╚═╝  ╚═╝ ·     ╚═╝                                      ║
+            ║                                                                           ║
+            ║                     🔥  KERNEL BUILD PIPELINE  🔥                          ║
+            ║                                                                           ║
+            ╚═══════════════════════════════════════════════════════════════════════════╝
+            BANNER
+            echo ""
+            echo "  ┌───────────────────────  BUILD PARAMETERS  ───────────────────────┐"
+            printf "  │ %-20s : %s\n" "🏷️  Defconfig"       "<< pipeline.parameters.defconfig >>"
+            printf "  │ %-20s : %s\n" "⚙️  LTO"             "<< pipeline.parameters.lto >>"
+            printf "  │ %-20s : %s\n" "🧬 Neutron clang"   "<< pipeline.parameters.neutron_tag >>"
+            printf "  │ %-20s : %s\n" "🧹 Clean localver"  "<< pipeline.parameters.clean_localversion >>"
+            printf "  │ %-20s : %s\n" "📦 Publish release" "<< pipeline.parameters.release >>"
+            printf "  │ %-20s : %s\n" "🔖 Commit"          "${CIRCLE_SHA1}"
+            printf "  │ %-20s : %s\n" "🌿 Branch"          "${CIRCLE_BRANCH}"
+            printf "  │ %-20s : %s\n" "🕖 Local time"      "$(date '+%Y-%m-%d %H:%M:%S %Z')"
+            echo "  └───────────────────────────────────────────────────────────────────┘"
+
+      # ─────────────────────────────────────────────────────────────
+      #  🧹 CLEAN localversion-cip / localversion-st
+      # ─────────────────────────────────────────────────────────────
+      - run:
+          name: "🧹 Clean localversion files"
+          command: |
+            if [ "<< pipeline.parameters.clean_localversion >>" != "true" ]; then
+              echo "  ⏭️  Skipping clean (clean_localversion=false)"
+              exit 0
+            fi
+            set -euo pipefail
+            echo "╔═══════════════════════════════════════════════════════════════╗"
+            echo "║  🧹  REMOVING LOCALVERSION FILES (clean kernel release)       ║"
+            echo "╚═══════════════════════════════════════════════════════════════╝"
+            removed=0
+            for name in localversion-cip localversion-st; do
+              while IFS= read -r -d '' f; do
+                echo "  🗑️  Removing : $f"
+                if [ -s "$f" ]; then
+                  echo "     ↳ was    : $(cat "$f")"
+                else
+                  echo "     ↳ was    : <empty>"
+                fi
+                rm -f -- "$f"
+                removed=$((removed + 1))
+              done < <(find . -path ./.git -prune -o -name "$name" -type f -print0)
+            done
+            if [ "$removed" -eq 0 ]; then
+              echo "  ℹ️  No localversion-cip / localversion-st found — nothing to do."
+            else
+              echo "  ✅ Removed $removed file(s)."
+            fi
+            echo ""
+            echo "  📌 Current Makefile version fields:"
+            awk '/^(VERSION|PATCHLEVEL|SUBLEVEL|EXTRAVERSION) =/{print "     "$0}' Makefile || true
+
+      # ─────────────────────────────────────────────────────────────
+      #  ⚙️ CONFIGURE
+      # ─────────────────────────────────────────────────────────────
+      - run:
+          name: "⚙️ Configure"
+          command: |
+            set -euo pipefail
+            export DEFCONFIG="<< pipeline.parameters.defconfig >>"
+            export LTO="<< pipeline.parameters.lto >>"
+            echo "╔═══════════════════════════════════════════════════════════════╗"
+            echo "║  ⚙️  CONFIGURING KERNEL                                       ║"
+            echo "╚═══════════════════════════════════════════════════════════════╝"
+            printf "  %-14s : %s\n" "🏷️  Defconfig" "$DEFCONFIG"
+            printf "  %-14s : %s\n" "⚙️  LTO"       "$LTO"
+            printf "  %-14s : %s\n" "🧬 Compiler"  "$(clang --version | head -1)"
+            echo ""
+            [[ "$DEFCONFIG" =~ ^[A-Za-z0-9_-]+$ ]]
+            make O=out $KARGS "vendor/${DEFCONFIG}_defconfig"
+            case "$LTO" in
+              thin) scripts/config --file out/.config -d LTO_CLANG_FULL -e LTO_CLANG_THIN ;;
+              none) scripts/config --file out/.config -d LTO_CLANG_FULL -d LTO_CLANG_THIN -e LTO_NONE ;;
+            esac
+            make O=out $KARGS olddefconfig
+            echo ""
+            echo "  ─── Resolved options ───"
+            grep -E '^CONFIG_(LTO[A-Z_]*|POLLY_CLANG|KSU|KSU_SUSFS|KSU_MANUAL_HOOK|ZRAM_DEF_COMP|DEFAULT_TCP_CONG|BUILD_ARM64_APPENDED_KERNEL_IMAGE_NAME)=' out/.config | sed 's/^/    /' || true
+            # Guard: KernelSU without an active hook mode builds fine but root never works.
+            if grep -q '^CONFIG_KSU=y' out/.config \
+               && ! grep -q '^CONFIG_KSU_SUSFS=y' out/.config \
+               && ! grep -q '^CONFIG_KSU_MANUAL_HOOK=y' out/.config; then
+              echo "  ❌ CONFIG_KSU=y but no hook mode is enabled" >&2; exit 1
+            fi
+            # The source hooks are SUSFS inline hooks; manual-hook mode alone has none.
+            if grep -q '^CONFIG_KSU_MANUAL_HOOK=y' out/.config \
+               && ! grep -q '^CONFIG_KSU_SUSFS=y' out/.config; then
+              echo "  ❌ CONFIG_KSU_MANUAL_HOOK=y without CONFIG_KSU_SUSFS: hooks are compiled out" >&2; exit 1
+            fi
+            echo "  ✅ Configuration OK."
+
+      # ─────────────────────────────────────────────────────────────
+      #  🔨 BUILD
+      # ─────────────────────────────────────────────────────────────
+      - run:
+          name: "🔨 Build"
+          command: |
+            set -euo pipefail
+            echo "╔═══════════════════════════════════════════════════════════════╗"
+            echo "║  🔨  BUILDING KERNEL                                          ║"
+            echo "╚═══════════════════════════════════════════════════════════════╝"
+            IMG=$(sed -n 's/^CONFIG_BUILD_ARM64_APPENDED_KERNEL_IMAGE_NAME="\(.*\)"/\1/p' out/.config)
+            IMG=${IMG:-Image.gz-dtb}
+            echo "export IMG=$IMG" >> "$BASH_ENV"
+            printf "  %-14s : %s\n" "🎯 Target"    "$IMG"
+            printf "  %-14s : %s\n" "🧵 Jobs"      "$(nproc)"
+            printf "  %-14s : %s WIB\n" "⏱️  Started" "$(date +%H:%M:%S)"
+            echo ""
+            START=$(date +%s)
+            make O=out $KARGS -j"$(nproc)" "$IMG" 2>&1 | tee build.log
+            ELAPSED=$(( $(date +%s) - START ))
+            echo ""
+            echo "  ═══════════════════════════════════════════════════════════════"
+            printf "  ✅ %-14s : %s\n" "Build done in" "${ELAPSED}s"
+            printf "  📦 %-14s : %s\n" "Output"        "$(ls -lh out/arch/arm64/boot/$IMG | awk '{print $5, $9}')"
+            printf "  ⏱️  %-14s : %s WIB\n" "Finished"  "$(date +%H:%M:%S)"
+            echo "  ═══════════════════════════════════════════════════════════════"
+
+      # ─────────────────────────────────────────────────────────────
+      #  📦 PACKAGE (AnyKernel3)
+      # ─────────────────────────────────────────────────────────────
+      - run:
+          name: "📦 Package (AnyKernel3)"
+          command: |
+            set -euo pipefail
+            export DEFCONFIG="<< pipeline.parameters.defconfig >>"
+            SHA=$(git rev-parse --short HEAD)
+            DATE=$(date +%Y%m%d)
+            case "$DEFCONFIG" in
+              bouquet*)  DEVICES="tulip twolip whyred bouquet" ;;
+              tulip*)    DEVICES="tulip" ;;
+              whyred*)   DEVICES="whyred" ;;
+              lavender*) DEVICES="lavender" ;;
+              wayne*)    DEVICES="wayne jasmine_sprout" ;;
+              *)         DEVICES="" ;;
+            esac
+            echo "export DEVICES=\"$DEVICES\"" >> "$BASH_ENV"
+            echo "export DEFCONFIG=$DEFCONFIG"  >> "$BASH_ENV"
+            echo "export SHA=$SHA"              >> "$BASH_ENV"
+            echo "export DATE=$DATE"            >> "$BASH_ENV"
+            echo "╔═══════════════════════════════════════════════════════════════╗"
+            echo "║  📦  PACKAGING ANYKERNEL3                                     ║"
+            echo "╚═══════════════════════════════════════════════════════════════╝"
+            # pinned commit, not the default branch head
+            git init -q ak3
+            git -C ak3 fetch -q --depth=1 https://github.com/osm0sis/AnyKernel3 41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1
+            git -C ak3 checkout -q FETCH_HEAD
+            rm -rf ak3/.git ak3/.github ak3/README.md ak3/modules ak3/patch ak3/ramdisk
+            cp "out/arch/arm64/boot/$IMG" ak3/
+            {
+              echo "properties() { '"
+              echo "kernel.string=${DEFCONFIG} ${SHA} ${DATE} (BakaSU + SUSFS) [M•R•T]"
+              echo "do.devicecheck=$([ -n "$DEVICES" ] && echo 1 || echo 0)"
+              echo "do.modules=0"
+              echo "do.systemless=0"
+              echo "do.cleanup=1"
+              echo "do.cleanuponabort=0"
+              n=1; for d in $DEVICES; do echo "device.name${n}=${d}"; n=$((n+1)); done
+              echo "supported.versions="
+              echo "supported.patchlevels="
+              echo "supported.vendorpatchlevels="
+              echo "'; } # end properties"
+              cat \<<'AKEOF'
+
+            boot_attributes() {
+            set_perm_recursive 0 0 755 644 $RAMDISK/*;
+            set_perm_recursive 0 0 750 750 $RAMDISK/init* $RAMDISK/sbin;
+            } # end attributes
+
+            BLOCK=auto;
+            IS_SLOT_DEVICE=auto;
+            RAMDISK_COMPRESSION=auto;
+            PATCH_VBMETA_FLAG=auto;
+
+            . tools/ak3-core.sh;
+
+            # keep the stock ramdisk untouched, only swap the kernel
+            split_boot;
+            flash_boot;
+            AKEOF
+            } > ak3/anykernel.sh
+            ZIP="kernel-${DEFCONFIG}-${SHA}-${DATE}.zip"
+            (cd ak3 && zip -r9 "../$ZIP" . -x '.git*')
+            echo "export ZIP=$ZIP" >> "$BASH_ENV"
+            cp out/.config "config-${DEFCONFIG}.txt"
+            echo ""
+            echo "  ┌───────────────────────  PACKAGE SUMMARY  ───────────────────────┐"
+            printf "  │ %-16s : %s\n" "📱 Devices"   "${DEVICES:-<none>}"
+            printf "  │ %-16s : %s\n" "🔖 Commit"    "${SHA}"
+            printf "  │ %-16s : %s\n" "📅 Date"      "${DATE} (WIB)"
+            printf "  │ %-16s : %s\n" "📦 Zip"       "${ZIP}"
+            printf "  │ %-16s : %s\n" "💾 Size"      "$(du -h "$ZIP" | cut -f1)"
+            printf "  │ %-16s : %s\n" "⚙️  Config"   "config-${DEFCONFIG}.txt"
+            echo "  └─────────────────────────────────────────────────────────────────┘"
+
+      # ─────────────────────────────────────────────────────────────
+      #  🎨 AROMA (tulip & bouquet only, non-fatal)
+      # ─────────────────────────────────────────────────────────────
+      - run:
+          name: "🎨 Package (Aroma installer, tulip and bouquet)"
+          command: |
+            if [[ "<< pipeline.parameters.defconfig >>" != tulip* ]] \
+               && [[ "<< pipeline.parameters.defconfig >>" != bouquet* ]]; then
+              echo "  ⏭️  Skipping Aroma (not tulip/bouquet)"
+              exit 0
+            fi
+            # Optional extra zip with OC/UC/UV/zram/energy-model options.
+            # Downloads a pinned third-party resource zip — must never
+            # fail the build or the normal release.
+            (
+              set -euo pipefail
+              export DEFCONFIG="<< pipeline.parameters.defconfig >>"
+              SHA=$(git rev-parse --short HEAD)
+              AROMA_ZIP="${ZIP%.zip}-aroma.zip"
+              # The generator's default gate is tulip/twolip only, so name the devices
+              # this defconfig is for (a whyred zip must not reject whyred).
+              case "$DEFCONFIG" in
+                bouquet*) AROMA_DEV="tulip twolip whyred"; AROMA_NAME="Redmi Note 6 Pro / Note 5 Pro (Tulip + Whyred)" ;;
+                tulip*)   AROMA_DEV="tulip twolip";        AROMA_NAME="Redmi Note 6 Pro (Tulip)" ;;
+                whyred*)  AROMA_DEV="whyred";              AROMA_NAME="Redmi Note 5 Pro (Whyred)" ;;
+                *) echo "no Aroma device set for $DEFCONFIG" >&2; exit 1 ;;
+              esac
+              bash installer/make-aroma-zip.sh -i "out/arch/arm64/boot/$IMG" \
+                -o "$AROMA_ZIP" -n "SanKernel ${DEFCONFIG} ${SHA}" \
+                -d "$AROMA_DEV" -D "$AROMA_NAME"
+              if [ -f "$AROMA_ZIP" ]; then
+                echo "export AROMA_ZIP=$AROMA_ZIP" >> "$BASH_ENV"
+              fi
+            ) || echo "  ⚠️  Aroma packaging failed (non-fatal, continuing)"
+
+      # ─────────────────────────────────────────────────────────────
+      #  📤 ARTIFACTS
+      # ─────────────────────────────────────────────────────────────
+      - run:
+          name: "📦 Collect artifacts"
+          command: |
+            set -euo pipefail
+            mkdir -p artifacts failure-log
+            cp "$ZIP" artifacts/ 2>/dev/null || true
+            if [ -n "${AROMA_ZIP:-}" ] && [ -f "$AROMA_ZIP" ]; then
+              cp "$AROMA_ZIP" artifacts/
+            fi
+            cp "config-${DEFCONFIG}.txt" artifacts/ 2>/dev/null || true
+            cp "out/arch/arm64/boot/$IMG" artifacts/ 2>/dev/null || true
+            ls -la artifacts/
+
+      - store_artifacts:
+          path: artifacts
+          destination: kernel-artifacts
+
+      - run:
+          name: "📤 Prepare failure log"
+          when: on_fail
+          command: |
+            mkdir -p failure-log
+            cp build.log failure-log/ 2>/dev/null || true
+            ls -la failure-log/ 2>/dev/null || true
+
+      - store_artifacts:
+          path: failure-log
+          destination: failure-log
+          when: on_fail
+
+      # ─────────────────────────────────────────────────────────────
+      #  🚀 PUBLISH RELEASE
+      # ─────────────────────────────────────────────────────────────
+      - run:
+          name: "🚀 Publish release"
+          command: |
+            set -euo pipefail
+            if [ "<< pipeline.parameters.release >>" != "true" ]; then
+              echo "  ⏭️  Release disabled, skipping."
+              exit 0
+            fi
+            if [ -z "${GH_TOKEN:-}" ]; then
+              echo "  ❌ GH_TOKEN is not set. Cannot publish release." >&2
+              exit 1
+            fi
+
+            # Install gh CLI if not present
+            if ! command -v gh >/dev/null 2>&1; then
+              echo "  📦 Installing gh CLI…"
+              curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+                | sudo tee /usr/share/keyrings/githubcli-archive-keyring.gpg >/dev/null
+              sudo chmod go+r /usr/share/keyrings/githubcli-archive-keyring.gpg
+              echo "deb [arch=amd64 signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+                | sudo tee /etc/apt/sources.list.d/github-cli.list >/dev/null
+              sudo apt-get update -qq
+              sudo apt-get install -y gh
+            fi
+
+            echo "╔═══════════════════════════════════════════════════════════════╗"
+            echo "║  🚀  PUBLISHING GITHUB RELEASE                                ║"
+            echo "╚═══════════════════════════════════════════════════════════════╝"
+            export DEFCONFIG="<< pipeline.parameters.defconfig >>"
+            SHA=$(git rev-parse --short HEAD)
+            DATE=$(date +%Y%m%d)
+            TIME=$(date +%H:%M)
+            TAG="build-${DEFCONFIG}-${DATE}-${SHA}"
+            cp "out/arch/arm64/boot/$IMG" "$IMG"
+            sha256sum "$ZIP" ${AROMA_ZIP:+"$AROMA_ZIP"} "$IMG" "config-${DEFCONFIG}.txt" > sha256sums.txt
+
+            # ── Collect info for the release notes ──────────────────────
+            KVER=$(make -s kernelversion 2>/dev/null || echo "unknown")
+            LTO_CFG=$(grep -E '^CONFIG_(LTO_CLANG_FULL|LTO_CLANG_THIN|LTO_NONE)=y' out/.config | head -1 | cut -d= -f1 | sed 's/^CONFIG_//' || echo "UNKNOWN")
+            if grep -q '^CONFIG_POLLY_CLANG=y' out/.config; then POLLY="✅ Enabled"; else POLLY="❌ Disabled"; fi
+            ZRAM=$(grep -E '^CONFIG_ZRAM_DEF_COMP="' out/.config | cut -d'"' -f2 || echo "unknown")
+            TCP=$(grep -E '^CONFIG_DEFAULT_TCP_CONG="' out/.config | cut -d'"' -f2 || echo "unknown")
+            if grep -q '^CONFIG_KSU=y' out/.config; then
+              KSU_STR="✅ Enabled"
+              grep -q '^CONFIG_KSU_SUSFS=y' out/.config && KSU_STR="$KSU_STR + SUSFS"
+              grep -q '^CONFIG_KSU_MANUAL_HOOK=y' out/.config && KSU_STR="$KSU_STR (manual hook)"
+            else
+              KSU_STR="❌ Disabled"
+            fi
+            if [ -n "${AROMA_ZIP:-}" ]; then
+              STEP3="install \`${ZIP}\` (or \`${AROMA_ZIP}\` for OC/UV/zram options)"
+            else
+              STEP3="install \`${ZIP}\`"
+            fi
+
+            REPO_SLUG="${CIRCLE_PROJECT_USERNAME}/${CIRCLE_PROJECT_REPONAME}"
+            REPO_URL="https://github.com/${REPO_SLUG}"
+
+            echo "  🏷️  Tag    : $TAG"
+            echo "  🎯 Target : $CIRCLE_SHA1"
+            echo "  📝 Notes  : notes.md"
+            echo ""
+
+            # ── Build the release notes ────────────────────────────────
+            {
+              echo "# 🚀 RebornKernel — \`${DEFCONFIG}\`"
+              echo ""
+              echo "<div align=\"center\">"
+              echo ""
+              echo "**Build Pipeline by M•R•T**  ·  🔥 Automated CI Build"
+              echo ""
+              echo "</div>"
+              echo ""
+              echo "---"
+              echo ""
+              echo "## 📋 Build Information"
+              echo ""
+              echo "| Property | Value |"
+              echo "|:---------|:------|"
+              echo "| 🏷️ **Defconfig** | \`${DEFCONFIG}\` |"
+              echo "| 🧬 **Kernel Version** | \`${KVER}\` |"
+              echo "| ⚙️ **LTO Mode** | \`${LTO_CFG}\` |"
+              echo "| 🎯 **Polly** | ${POLLY} |"
+              echo "| 🔒 **KernelSU** | ${KSU_STR} |"
+              echo "| 🗜️ **ZRAM Compressor** | \`${ZRAM}\` |"
+              echo "| 🌐 **TCP Congestion** | \`${TCP}\` |"
+              echo "| 🧬 **Compiler** | $(clang --version | head -1) |"
+              echo "| 🔖 **Commit** | \`${SHA}\` |"
+              echo "| 📅 **Build Date** | ${DATE} ${TIME} WIB |"
+              echo "| 🖥️ **Runner** | $(uname -s) / $(uname -m) |"
+              echo ""
+              echo "## 📦 Downloads"
+              echo ""
+              echo "| File | Description |"
+              echo "|:-----|:------------|"
+              echo "| 📱 **\`${ZIP}\`** | 🎯 AnyKernel3 — flash in recovery |"
+              if [ -n "${AROMA_ZIP:-}" ]; then
+                echo "| 🎨 **\`${AROMA_ZIP}\`** | 🎛️ Aroma installer — OC/UC/UV/zram options |"
+              fi
+              echo "| 🖼️ **\`${IMG}\`** | 🧱 Raw kernel image |"
+              echo "| ⚙️ **\`config-${DEFCONFIG}.txt\`** | 📝 Resolved kernel config |"
+              echo "| 🔐 **\`sha256sums.txt\`** | ✅ SHA256 checksums |"
+              echo ""
+              echo "## 📱 Supported Devices"
+              echo ""
+              if [ -n "${DEVICES:-}" ]; then
+                for d in $DEVICES; do
+                  echo "- \`${d}\`"
+                done
+              else
+                echo "- *Not specified for this defconfig*"
+              fi
+              echo ""
+              echo "## 🔧 Installation"
+              echo ""
+              echo "1. 💾 **Backup** — make a full nandroid backup or at least backup your stock \`boot\` image"
+              echo "2. 🔄 **Reboot** into a custom recovery (TWRP, OrangeFox, PBRP, …)"
+              echo "3. 📲 **Flash** — ${STEP3}"
+              echo "4. 🧹 **(Optional)** Wipe cache/dalvik if you experience issues"
+              echo "5. 🚀 **Reboot** to system"
+              echo ""
+              echo "> 💡 **First boot** may take a few minutes while the kernel initializes. Don't panic if it seems slow!"
+              echo ""
+              echo "## 🔐 SHA256 Checksums"
+              echo ""
+              echo '```'
+              cat sha256sums.txt
+              echo '```'
+              echo ""
+              echo "## ⚠️ Important Notes"
+              echo ""
+              echo "- ✅ Automated build — **NOT** boot-tested by CI."
+              echo "- 📱 Ensure the defconfig matches your device codename."
+              echo "- 🎨 The Aroma zip downloads a third-party generator; verify checksums."
+              echo "- 🔄 If the build fails to boot, restore your backup boot image."
+              echo "- 🐛 Report bugs with device, ROM, and commit hash."
+              echo ""
+              echo "## 🔗 Useful Links"
+              echo ""
+              echo "- 🔖 **Commit**: [\`${SHA}\`](${REPO_URL}/commit/${CIRCLE_SHA1})"
+              echo "- 📚 **Full History**: [Commits](${REPO_URL}/commits/${CIRCLE_SHA1})"
+              echo "- 🐛 **Issues**: [Report a bug](${REPO_URL}/issues)"
+              echo ""
+              echo "---"
+              echo ""
+              echo "<div align=\"center\">"
+              echo ""
+              echo "### 💖 Built with the M•R•T Pipeline"
+              echo ""
+              echo "*Happy flashing!* 🔥"
+              echo ""
+              echo "</div>"
+            } > notes.md
+
+            gh release create "$TAG" --prerelease --target "$CIRCLE_SHA1" \
+              --title "${DEFCONFIG} ${DATE} (${SHA}) [M•R•T]" \
+              --notes-file notes.md \
+              "$ZIP" ${AROMA_ZIP:+"$AROMA_ZIP"} "$IMG" "config-${DEFCONFIG}.txt" sha256sums.txt
+
+            echo "  ✅ Release published : ${REPO_URL}/releases/tag/${TAG}"
+
+workflows:
+  build-kernel:
+    jobs:
+      - build:
+          # Aktifkan context kalau GH_TOKEN disimpan di context:
+          # context:
+          #   - gh-release
+          filters:
+            branches:
+              only:
+                - master
