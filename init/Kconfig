@@ -1318,7 +1318,8 @@ config SCHED_BORE
 	help
 	  Score CFS tasks by burst time (runtime since last sleep
 	  or yield) and stretch vruntime for greedy tasks so short
-	  interactive bursts win pick_next. Placement is unchanged.
+	  interactive bursts win pick_next. With SCHED_EEVDF, wakeup
+	  placement and lag limits are also adjusted.
 	  Toggle at runtime with kernel.sched_bore.
 
 	  If unsure, say Y.

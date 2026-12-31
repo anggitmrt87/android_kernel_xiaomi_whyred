@@ -843,6 +843,7 @@ struct bore_ctx {
 	u64	child_burst_cached;
 	u64	group_burst_cached;
 	u8	stop_update;
+	u8	futex_waiting;
 };
 #endif
 

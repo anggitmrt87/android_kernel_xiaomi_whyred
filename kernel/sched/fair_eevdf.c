@@ -118,6 +118,8 @@ static s64 entity_lag(u64 avruntime, struct sched_entity *se)
 
 	vlag = (s64)avruntime - (s64)se->vruntime;
 	limit = calc_delta_fair(max_t(u64, 2 * slice, TICK_NSEC), se);
+	if (bore_enabled())
+		limit >>= 1;
 
 	return clamp(vlag, -limit, limit);
 }
@@ -128,6 +130,16 @@ static void update_entity_lag(struct cfs_rq *cfs_rq, struct sched_entity *se)
 
 	WARN_ON_ONCE(!se->on_rq);
 	se->vlag = entity_lag(avg_vruntime_skip(cfs_rq, se, in_tree), se);
+}
+
+static inline bool eevdf_futex_waiter(struct sched_entity *se)
+{
+#ifdef CONFIG_SCHED_BORE
+	return bore_enabled() && entity_is_task(se) &&
+	       task_of(se)->bore.futex_waiting;
+#else
+	return false;
+#endif
 }
 
 static void eevdf_update_slice(struct cfs_rq *cfs_rq, struct sched_entity *se)
@@ -179,6 +191,24 @@ static void eevdf_place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se,
 			vslice = 1;
 		se->deadline = se->vruntime + vslice;
 	}
+}
+
+/* Extra placement for wakeups, on top of eevdf_place_entity() */
+static void eevdf_place_wakeup(struct cfs_rq *cfs_rq, struct sched_entity *se)
+{
+	u64 vslice;
+
+	if (!bore_enabled())
+		return;
+
+	/* A futex waiter is due at once, so that it can release others */
+	if (eevdf_futex_waiter(se)) {
+		se->deadline = se->vruntime;
+		return;
+	}
+
+	vslice = calc_delta_fair(se->slice, se) >> 1;
+	se->deadline = se->vruntime + max_t(u64, vslice, 1);
 }
 
 static void clear_buddies(struct cfs_rq *cfs_rq, struct sched_entity *se);
@@ -294,6 +324,7 @@ static struct sched_entity *__pick_eevdf(struct cfs_rq *cfs_rq, bool parity)
 	 * preempts, including from pick_next after check_preempt.
 	 */
 	if (parity && sched_feat(RUN_TO_PARITY) && curr &&
+	    !eevdf_futex_waiter(curr) &&
 	    eevdf_slice_unexpired(curr) &&
 	    (!se || (s64)(se->deadline - curr->deadline) >= 0))
 		return curr;

@@ -4680,6 +4680,8 @@ enqueue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 		se->on_rq = 1;
 		place_entity(cfs_rq, se,
 			     !se->sum_exec_runtime && !(flags & ENQUEUE_WAKEUP));
+		if (flags & ENQUEUE_WAKEUP)
+			eevdf_place_wakeup(cfs_rq, se);
 	}
 #else
 	if (flags & ENQUEUE_WAKEUP)
