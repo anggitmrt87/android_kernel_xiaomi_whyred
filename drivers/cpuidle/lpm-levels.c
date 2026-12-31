@@ -63,6 +63,64 @@ static void cluster_prepare(struct lpm_cluster *cluster,
 static bool print_parsed_dt;
 module_param_named(print_parsed_dt, print_parsed_dt, bool, 0664);
 
+/*
+ * Runtime (awake) idle used to be WFI only, so CPUs never reached retention
+ * or power collapse unless the whole system suspended. deep_idle opts in to
+ * the levels described in the device tree:
+ *   0 - WFI only (default, previous behaviour)
+ *   1 - CPU retention/power collapse and cluster levels that do not involve
+ *       the RPM
+ *   2 - additionally allow cluster levels that notify the RPM (VDD min)
+ * Can be changed at runtime:
+ *   /sys/module/lpm_levels/parameters/deep_idle
+ * Note: with deep_idle == 0 the cpuidle core (TEO) still counts time in
+ * C2/C3 even though only WFI ran. Read deep_idle_stats (below) to see what
+ * the hardware was really asked to do.
+ */
+static unsigned int lpm_deep_idle;
+module_param_named(deep_idle, lpm_deep_idle, uint, 0664);
+
+/*
+ * What deep_idle really did, per CPU and level. The cpuidle core counts the
+ * state a driver returns, and (default governor TEO) it also counts C2/C3 when
+ * only WFI ran, so /sys/devices/system/cpu/cpuN/cpuidle/ cannot be trusted
+ * to show whether power collapse happened. This can:
+ *   /sys/module/lpm_levels/parameters/deep_idle_stats
+ * ok     = PSCI really entered the level and the CPU woke from it
+ * fail   = PSCI refused (or broadcast timer unavailable); WFI was used
+ * resched= a task became runnable while preparing; nothing was entered
+ */
+#define LPM_STAT_LEVELS	4
+struct lpm_deep_stat {
+	unsigned long ok[LPM_STAT_LEVELS];
+	unsigned long fail[LPM_STAT_LEVELS];
+	unsigned long resched[LPM_STAT_LEVELS];
+};
+static DEFINE_PER_CPU(struct lpm_deep_stat, lpm_deep_stats);
+
+static int lpm_deep_stats_get(char *buf, const struct kernel_param *kp)
+{
+	int cpu, i, len = 0;
+
+	for_each_possible_cpu(cpu) {
+		struct lpm_deep_stat *st = &per_cpu(lpm_deep_stats, cpu);
+
+		len += scnprintf(buf + len, PAGE_SIZE - len, "cpu%d", cpu);
+		for (i = 1; i < LPM_STAT_LEVELS; i++)
+			len += scnprintf(buf + len, PAGE_SIZE - len,
+					 " C%d ok=%lu fail=%lu resched=%lu |", i,
+					 st->ok[i], st->fail[i],
+					 st->resched[i]);
+		len += scnprintf(buf + len, PAGE_SIZE - len, "\n");
+	}
+	return len;
+}
+
+static const struct kernel_param_ops lpm_deep_stats_ops = {
+	.get = lpm_deep_stats_get,
+};
+module_param_cb(deep_idle_stats, &lpm_deep_stats_ops, NULL, 0444);
+
 /**
  * msm_cpuidle_get_deep_idle_latency - Get deep idle latency value
  *
@@ -187,6 +245,9 @@ static int cluster_select(struct lpm_cluster *cluster, bool from_idle)
 			break;
 
 		if (suspend_in_progress && from_idle && level->notify_rpm)
+			continue;
+
+		if (from_idle && level->notify_rpm && !(lpm_deep_idle & 2))
 			continue;
 
 		if (level->notify_rpm) {
@@ -455,23 +516,99 @@ static int psci_enter_sleep(struct lpm_cpu *cpu, int idx, bool from_idle)
 static int lpm_cpuidle_select(struct cpuidle_driver *drv,
 		struct cpuidle_device *dev, bool *stop_tick)
 {
+	struct lpm_cpu *cpu = per_cpu(cpu_lpm, dev->cpu);
+	s64 duration_ns = 0;
+	u32 sleep_us, latency_us;
+	struct cpumask mask;
+	int i, best = 0;
+
 #ifdef CONFIG_NO_HZ_COMMON
 	ktime_t delta_next;
-	s64 duration_ns = tick_nohz_get_sleep_length(&delta_next);
+
+	duration_ns = tick_nohz_get_sleep_length(&delta_next);
 
 	if (duration_ns <= TICK_NSEC)
 		*stop_tick = false;
 #endif
 
-	return 0;
+	if (!(lpm_deep_idle & 3) || !cpu || duration_ns <= 0)
+		return 0;
+
+	sleep_us = (u32)min_t(s64, duration_ns / NSEC_PER_USEC, U32_MAX);
+	cpumask_clear(&mask);
+	cpumask_set_cpu(dev->cpu, &mask);
+	latency_us = pm_qos_request_for_cpumask(PM_QOS_CPU_DMA_LATENCY, &mask);
+
+	/*
+	 * Deepest level that fits. Same rules as cluster_select(): a PM QoS
+	 * latency request equal to the exit latency already excludes the level.
+	 * "continue" rather than "break" so the result does not depend on the
+	 * DT listing levels in increasing latency order.
+	 */
+	for (i = 1; i < cpu->nlevels; i++) {
+		const struct power_params *pwr = &cpu->levels[i].pwr;
+
+		if (!lpm_cpu_mode_allow(dev->cpu, i, true))
+			continue;
+		if (latency_us <= pwr->exit_latency)
+			continue;
+		if (sleep_us < pwr->exit_latency + pwr->entry_latency ||
+		    sleep_us < pwr->min_residency)
+			continue;
+		best = i;
+	}
+
+	return best;
 }
 
 static int lpm_cpuidle_enter(struct cpuidle_device *dev,
 		struct cpuidle_driver *drv, int idx)
 {
-	wfi();
+	struct lpm_cpu *cpu = per_cpu(cpu_lpm, dev->cpu);
+	const struct cpumask *cpumask = get_cpu_mask(dev->cpu);
+	struct lpm_deep_stat *stat = this_cpu_ptr(&lpm_deep_stats);
+	int lvl = min(idx, LPM_STAT_LEVELS - 1);
+	u64 start_time, end_time;
+	bool success = false;
 
-	return idx;
+	/*
+	 * The active governor is whatever cpuidle selected (TEO has a higher
+	 * rating than "qcom" here), so idx comes from it and may name a level
+	 * the lpm sysfs switches have disabled: honour those.
+	 */
+	if (!idx || !(lpm_deep_idle & 3) || !cpu ||
+	    !lpm_cpu_mode_allow(dev->cpu, idx, true)) {
+		wfi();
+		return idx;
+	}
+
+	start_time = ktime_to_ns(ktime_get());
+
+	cpu_prepare(cpu, idx, true);
+	cluster_prepare(cpu->parent, cpumask, idx, true, start_time);
+
+	if (need_resched()) {
+		stat->resched[lvl]++;
+		goto exit;
+	}
+
+	/* psci_enter_sleep() returns 1 when the state was entered, <= 0 if not */
+	success = psci_enter_sleep(cpu, idx, true) > 0;
+	if (success) {
+		stat->ok[lvl]++;
+	} else {
+		stat->fail[lvl]++;
+		wfi();	/* could not enter the state: at least idle the core */
+	}
+exit:
+	end_time = ktime_to_ns(ktime_get());
+
+	cluster_unprepare(cpu->parent, cpumask, idx, true, end_time, success);
+	cpu_unprepare(cpu, idx, true);
+	local_irq_enable();
+
+	/* Report the state that really ran so cpuidle's own counters stay true */
+	return success ? idx : 0;
 }
 
 static void lpm_cpuidle_s2idle(struct cpuidle_device *dev,
@@ -515,7 +652,7 @@ static int cpuidle_register_cpu(struct cpuidle_driver *drv,
 	ret = cpuidle_register_driver(drv);
 	if (ret) {
 		pr_err("Failed to register cpuidle driver %d\n", ret);
-		goto failed_driver_register;
+		return ret;
 	}
 
 	for_each_cpu(cpu, mask) {
@@ -526,20 +663,38 @@ static int cpuidle_register_cpu(struct cpuidle_driver *drv,
 		if (ret) {
 			pr_err("Failed to register cpuidle driver for cpu:%u\n",
 					cpu);
-			goto failed_driver_register;
+			goto failed_device_register;
 		}
 	}
 	return ret;
-failed_driver_register:
+failed_device_register:
+	/* The core skips devices that never registered */
 	for_each_cpu(cpu, mask)
-		cpuidle_unregister_driver(drv);
+		cpuidle_unregister_device(&per_cpu(cpuidle_dev, cpu));
+	cpuidle_unregister_driver(drv);
 	return ret;
+}
+
+static void cpuidle_unregister_cpu(struct cpuidle_driver *drv,
+		struct cpumask *mask)
+{
+	int cpu;
+
+	for_each_cpu(cpu, mask)
+		cpuidle_unregister_device(&per_cpu(cpuidle_dev, cpu));
+	cpuidle_unregister_driver(drv);
 }
 #else
 static int cpuidle_register_cpu(struct cpuidle_driver *drv,
 		struct  cpumask *mask)
 {
 	return cpuidle_register(drv, NULL);
+}
+
+static void cpuidle_unregister_cpu(struct cpuidle_driver *drv,
+		struct cpumask *mask)
+{
+	cpuidle_unregister(drv);
 }
 #endif
 
@@ -618,10 +773,37 @@ static int cluster_cpuidle_register(struct lpm_cluster *cl)
 
 		if (ret) {
 			kfree(lpm_cpu->drv);
-			return -ENOMEM;
+			lpm_cpu->drv = NULL;
+			return ret;
 		}
 	}
 	return 0;
+}
+
+/*
+ * Undo cluster_cpuidle_register(), including a partial one. The structures
+ * are devm memory that goes away when the probe fails, so nothing may keep
+ * pointing at them.
+ */
+static void cluster_cpuidle_unregister(struct lpm_cluster *cl)
+{
+	struct lpm_cluster *n;
+	struct lpm_cpu *lpm_cpu;
+	unsigned int cpu;
+
+	list_for_each_entry(n, &cl->child, list)
+		cluster_cpuidle_unregister(n);
+
+	list_for_each_entry(lpm_cpu, &cl->cpu, list) {
+		if (lpm_cpu->drv) {
+			cpuidle_unregister_cpu(lpm_cpu->drv,
+					       &lpm_cpu->related_cpus);
+			kfree(lpm_cpu->drv);
+			lpm_cpu->drv = NULL;
+		}
+		for_each_cpu(cpu, &lpm_cpu->related_cpus)
+			per_cpu(cpu_lpm, cpu) = NULL;
+	}
 }
 
 /**
@@ -775,45 +957,39 @@ static int lpm_probe(struct platform_device *pdev)
 	if (print_parsed_dt)
 		cluster_dt_walkthrough(lpm_root_node);
 
-	/*
-	 * Register hotplug notifier before broadcast time to ensure there
-	 * to prevent race where a broadcast timer might not be setup on for a
-	 * core.  BUG in existing code but no known issues possibly because of
-	 * how late lpm_levels gets initialized.
-	 */
-	suspend_set_ops(&lpm_suspend_ops);
-	s2idle_set_ops(&lpm_s2idle_ops);
-
 	register_cluster_lpm_stats(lpm_root_node, NULL);
 
 	ret = cluster_cpuidle_register(lpm_root_node);
-	put_online_cpus();
 	if (ret) {
 		pr_err("Failed to register with cpuidle framework\n");
 		goto failed;
 	}
 
-	ret = cpuhp_setup_state(CPUHP_AP_QCOM_SLEEP_STARTING,
+	/* CPU hotplug stays locked out until the callbacks are in place */
+	ret = cpuhp_setup_state_cpuslocked(CPUHP_AP_QCOM_SLEEP_STARTING,
 			"AP_QCOM_SLEEP_STARTING",
 			lpm_starting_cpu, lpm_dying_cpu);
 	if (ret)
 		goto failed;
+	put_online_cpus();
 
+	suspend_set_ops(&lpm_suspend_ops);
+	s2idle_set_ops(&lpm_s2idle_ops);
+
+	/*
+	 * The per-level sysfs nodes are only for tuning. Failing the probe
+	 * over them would free the data the idle states are already using.
+	 */
 	module_kobj = kset_find_obj(module_kset, KBUILD_MODNAME);
-	if (!module_kobj) {
+	if (!module_kobj)
 		pr_err("Cannot find kobject for module %s\n", KBUILD_MODNAME);
-		ret = -ENOENT;
-		goto failed;
-	}
-
-	ret = create_cluster_lvl_nodes(lpm_root_node, module_kobj);
-	if (ret) {
+	else if (create_cluster_lvl_nodes(lpm_root_node, module_kobj))
 		pr_err("Failed to create cluster level nodes\n");
-		goto failed;
-	}
 
 	return 0;
 failed:
+	cluster_cpuidle_unregister(lpm_root_node);
+	put_online_cpus();
 	free_cluster_node(lpm_root_node);
 	lpm_root_node = NULL;
 	return ret;

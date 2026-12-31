@@ -1,0 +1,292 @@
+name: build-kernel
+
+# Manual build with Neutron clang (clang + lld + Polly, LLVM=1).
+# Produces a flashable AnyKernel3 zip and the raw Image.gz-dtb.
+# Separate from asuna-kernel.yml, which is managed by the ASUNA build bot.
+
+"on":
+  workflow_dispatch:
+    inputs:
+      defconfig:
+        description: "arch/arm64/configs/vendor/<name>_defconfig (tulip/whyred are the tested ones; sdm660-perf is left out because it does not build)"
+        required: true
+        default: tulip-perf
+        type: choice
+        options:
+          - bouquet-perf
+          - tulip-perf
+          - whyred-perf
+          - lavender-perf
+          - wayne-perf
+          - wayne-old-perf
+          - wayne-oss-perf
+      lto:
+        description: "LTO mode (full LTO needs a lot of RAM at link time; fall back to thin if the job is OOM-killed)"
+        required: true
+        default: defconfig
+        type: choice
+        options:
+          - defconfig
+          - thin
+          - none
+      neutron_tag:
+        description: "Neutron clang release tag (empty = latest)"
+        required: false
+        default: "06092026"
+        type: string
+      release:
+        description: "Publish the zip as a GitHub (pre-)release"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write   # needed only for the release step
+
+concurrency:
+  group: build-kernel-${{ github.ref }}-${{ inputs.defconfig }}
+  cancel-in-progress: true
+
+env:
+  KARGS: >-
+    ARCH=arm64 LLVM=1 LLVM_IAS=1
+    CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm
+    OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
+    CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+    CLANG_TRIPLE=aarch64-linux-gnu-
+    HOSTCC=gcc HOSTCXX=g++
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Checkout (with the BakaSU submodule)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Unshallow KernelSU
+        # BakaSU derives its version code from the submodule commit count,
+        # so a depth-1 submodule would produce a wrong (too low) version.
+        run: |
+          set -euo pipefail
+          if [ "$(git -C KernelSU rev-parse --is-shallow-repository)" = "true" ]; then
+            git -C KernelSU fetch --unshallow --tags
+          fi
+          echo "BakaSU commits: $(git -C KernelSU rev-list --count HEAD)"
+
+      - name: Free disk space and add swap
+        run: |
+          set -euxo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo swapoff -a || true
+          sudo fallocate -l 8G /mnt/kernel.swap
+          sudo chmod 600 /mnt/kernel.swap
+          sudo mkswap /mnt/kernel.swap
+          sudo swapon /mnt/kernel.swap
+          free -h
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev cpio zip zstd lz4 xz-utils \
+            patchelf python3 curl ca-certificates make gcc g++
+
+      - name: Install Neutron clang
+        env:
+          NEUTRON_TAG: ${{ inputs.neutron_tag }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$NEUTRON_TAG" =~ ^[A-Za-z0-9._-]*$ ]]; then
+            echo "invalid neutron_tag" >&2; exit 1
+          fi
+          mkdir -p "$HOME/toolchains/neutron-clang"
+          cd "$HOME/toolchains/neutron-clang"
+          # pinned commit: a moving branch would run whatever it contains at build time
+          curl -fsSLo antman https://raw.githubusercontent.com/Neutron-Toolchains/antman/0b32c45e3ad83a953b4bc3fd2feb4ad3cc87c1e8/antman
+          chmod +x antman
+          if [ -n "$NEUTRON_TAG" ]; then ./antman -S="$NEUTRON_TAG"; else ./antman -S; fi
+          # Older runner glibc/libstdc++ than the toolchain was built with:
+          if ! ./bin/clang --version >/dev/null 2>&1; then
+            ./antman --patch=glibc
+          fi
+          ./bin/clang --version
+          echo "$HOME/toolchains/neutron-clang/bin" >> "$GITHUB_PATH"
+
+      - name: Configure
+        env:
+          DEFCONFIG: ${{ inputs.defconfig }}
+          LTO: ${{ inputs.lto }}
+        run: |
+          set -euo pipefail
+          [[ "$DEFCONFIG" =~ ^[A-Za-z0-9_-]+$ ]]
+          clang --version | head -1
+          make O=out $KARGS "vendor/${DEFCONFIG}_defconfig"
+          case "$LTO" in
+            thin) scripts/config --file out/.config -d LTO_CLANG_FULL -e LTO_CLANG_THIN ;;
+            none) scripts/config --file out/.config -d LTO_CLANG_FULL -d LTO_CLANG_THIN -e LTO_NONE ;;
+          esac
+          make O=out $KARGS olddefconfig
+          echo "---- resolved options ----"
+          grep -E '^CONFIG_(LTO[A-Z_]*|POLLY_CLANG|KSU|KSU_SUSFS|KSU_MANUAL_HOOK|ZRAM_DEF_COMP|DEFAULT_TCP_CONG|BUILD_ARM64_APPENDED_KERNEL_IMAGE_NAME)=' out/.config || true
+          # Guard: KernelSU without an active hook mode builds fine but root never works.
+          if grep -q '^CONFIG_KSU=y' out/.config \
+             && ! grep -q '^CONFIG_KSU_SUSFS=y' out/.config \
+             && ! grep -q '^CONFIG_KSU_MANUAL_HOOK=y' out/.config; then
+            echo "CONFIG_KSU=y but no hook mode is enabled" >&2; exit 1
+          fi
+          # The source hooks are SUSFS inline hooks; manual-hook mode alone has none.
+          if grep -q '^CONFIG_KSU_MANUAL_HOOK=y' out/.config \
+             && ! grep -q '^CONFIG_KSU_SUSFS=y' out/.config; then
+            echo "CONFIG_KSU_MANUAL_HOOK=y without CONFIG_KSU_SUSFS: hooks are compiled out" >&2; exit 1
+          fi
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          IMG=$(sed -n 's/^CONFIG_BUILD_ARM64_APPENDED_KERNEL_IMAGE_NAME="\(.*\)"/\1/p' out/.config)
+          IMG=${IMG:-Image.gz-dtb}
+          echo "IMG=$IMG" >> "$GITHUB_ENV"
+          START=$(date +%s)
+          make O=out $KARGS -j"$(nproc)" "$IMG" 2>&1 | tee build.log
+          echo "Build time: $(( $(date +%s) - START ))s"
+          ls -l "out/arch/arm64/boot/$IMG"
+
+      - name: Package (AnyKernel3)
+        env:
+          DEFCONFIG: ${{ inputs.defconfig }}
+        run: |
+          set -euo pipefail
+          SHA=$(git rev-parse --short HEAD)
+          DATE=$(date -u +%Y%m%d)
+          case "$DEFCONFIG" in
+            bouquet*)  DEVICES="tulip twolip whyred bouquet" ;;
+            tulip*)    DEVICES="tulip" ;;
+            whyred*)   DEVICES="whyred" ;;
+            lavender*) DEVICES="lavender" ;;
+            wayne*)    DEVICES="wayne jasmine_sprout" ;;
+            *)         DEVICES="" ;;
+          esac
+          # pinned commit, not the default branch head
+          git init -q ak3
+          git -C ak3 fetch -q --depth=1 https://github.com/osm0sis/AnyKernel3 41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1
+          git -C ak3 checkout -q FETCH_HEAD
+          rm -rf ak3/.git ak3/.github ak3/README.md ak3/modules ak3/patch ak3/ramdisk
+          cp "out/arch/arm64/boot/$IMG" ak3/
+          {
+            echo "properties() { '"
+            echo "kernel.string=${DEFCONFIG} ${SHA} ${DATE} (BakaSU + SUSFS)"
+            echo "do.devicecheck=$([ -n "$DEVICES" ] && echo 1 || echo 0)"
+            echo "do.modules=0"
+            echo "do.systemless=0"
+            echo "do.cleanup=1"
+            echo "do.cleanuponabort=0"
+            n=1; for d in $DEVICES; do echo "device.name${n}=${d}"; n=$((n+1)); done
+            echo "supported.versions="
+            echo "supported.patchlevels="
+            echo "supported.vendorpatchlevels="
+            echo "'; } # end properties"
+            cat <<'AKEOF'
+
+          boot_attributes() {
+          set_perm_recursive 0 0 755 644 $RAMDISK/*;
+          set_perm_recursive 0 0 750 750 $RAMDISK/init* $RAMDISK/sbin;
+          } # end attributes
+
+          BLOCK=auto;
+          IS_SLOT_DEVICE=auto;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          # keep the stock ramdisk untouched, only swap the kernel
+          split_boot;
+          flash_boot;
+          AKEOF
+          } > ak3/anykernel.sh
+          ZIP="kernel-${DEFCONFIG}-${SHA}-${DATE}.zip"
+          (cd ak3 && zip -r9 "../$ZIP" . -x '.git*')
+          echo "ZIP=$ZIP" >> "$GITHUB_ENV"
+          cp out/.config "config-${DEFCONFIG}.txt"
+          {
+            echo "### ${DEFCONFIG}"
+            echo "- zip: \`$ZIP\` ($(du -h "$ZIP" | cut -f1))"
+            echo "- compiler: $(clang --version | head -1)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Package (Aroma installer, tulip and bouquet)
+        # Optional extra zip with OC/UC/UV/zram/energy-model options. It
+        # downloads a pinned third-party resource zip, so it must never be
+        # able to fail the build or the normal release.
+        if: ${{ startsWith(inputs.defconfig, 'tulip') || startsWith(inputs.defconfig, 'bouquet') }}
+        continue-on-error: true
+        env:
+          DEFCONFIG: ${{ inputs.defconfig }}
+        run: |
+          set -euo pipefail
+          SHA=$(git rev-parse --short HEAD)
+          AROMA_ZIP="${ZIP%.zip}-aroma.zip"
+          # The generator's default gate is tulip/twolip only, so name the devices
+          # this defconfig is for (a whyred zip must not reject whyred).
+          case "$DEFCONFIG" in
+            bouquet*) AROMA_DEV="tulip twolip whyred"; AROMA_NAME="Redmi Note 6 Pro / Note 5 Pro (Tulip + Whyred)" ;;
+            tulip*)   AROMA_DEV="tulip twolip";        AROMA_NAME="Redmi Note 6 Pro (Tulip)" ;;
+            whyred*)  AROMA_DEV="whyred";              AROMA_NAME="Redmi Note 5 Pro (Whyred)" ;;
+            *) echo "no Aroma device set for $DEFCONFIG" >&2; exit 1 ;;
+          esac
+          bash installer/make-aroma-zip.sh -i "out/arch/arm64/boot/$IMG" \
+            -o "$AROMA_ZIP" -n "SanKernel ${DEFCONFIG} ${SHA}" \
+            -d "$AROMA_DEV" -D "$AROMA_NAME"
+          echo "AROMA_ZIP=$AROMA_ZIP" >> "$GITHUB_ENV"
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-${{ inputs.defconfig }}
+          path: |
+            ${{ env.ZIP }}
+            ${{ env.AROMA_ZIP }}
+            out/arch/arm64/boot/${{ env.IMG }}
+            config-${{ inputs.defconfig }}.txt
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Publish release
+        if: ${{ inputs.release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFCONFIG: ${{ inputs.defconfig }}
+        run: |
+          set -euo pipefail
+          SHA=$(git rev-parse --short HEAD)
+          DATE=$(date -u +%Y%m%d)
+          TAG="build-${DEFCONFIG}-${DATE}-${SHA}"
+          cp "out/arch/arm64/boot/$IMG" "$IMG"
+          sha256sum "$ZIP" ${AROMA_ZIP:+"$AROMA_ZIP"} "$IMG" "config-${DEFCONFIG}.txt" > sha256sums.txt
+          {
+            echo "Automated build of \`${DEFCONFIG}\` at ${SHA} (BakaSU + SUSFS)."
+            echo
+            echo "- compiler: $(clang --version | head -1)"
+            grep -E '^CONFIG_(LTO_CLANG_[A-Z]+|POLLY_CLANG|ZRAM_DEF_COMP|DEFAULT_TCP_CONG)=' out/.config | sed 's/^/- /'
+            echo
+            echo "Flash the zip in recovery. Not boot-tested by CI."
+            [ -n "${AROMA_ZIP:-}" ] && echo "The -aroma zip adds an Aroma menu (CPU/GPU OC, UC, UV/OV, zram size)."
+          } > notes.md
+          gh release create "$TAG" --prerelease --target "$GITHUB_SHA" \
+            --title "${DEFCONFIG} ${DATE} (${SHA})" --notes-file notes.md \
+            "$ZIP" ${AROMA_ZIP:+"$AROMA_ZIP"} "$IMG" "config-${DEFCONFIG}.txt" sha256sums.txt
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ inputs.defconfig }}
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7

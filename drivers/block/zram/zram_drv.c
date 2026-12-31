@@ -1432,7 +1432,7 @@ static int zram_read_from_zspool(struct zram *zram, struct page *page,
 	src = zs_map_object(zram->mem_pool, handle, ZS_MM_RO);
 	if (size == PAGE_SIZE) {
 		dst = kmap_atomic(page);
-		memcpy(dst, src, PAGE_SIZE);
+		copy_page(dst, src);
 		kunmap_atomic(dst);
 		ret = 0;
 	} else {
@@ -2187,20 +2187,44 @@ static void zram_reset_device(struct zram *zram)
 	up_write(&zram->init_lock);
 }
 
+/*
+ * The default zram size is 2 GB but never more than half of physical RAM
+ * (4 GB device -> 2 GB, 3 GB -> 1.5 GB). More than that makes reclaim burn
+ * CPU compressing pages and the device lags instead of getting more usable
+ * memory. An explicit zram.resize= on the command line overrides this limit.
+ *
+ * totalram_pages() excludes firmware/kernel reserved memory (a "4 GB" phone
+ * reports ~3.6 GB), so round the RAM size up to whole GB before halving.
+ */
+static u64 zram_max_disksize(void)
+{
+	u64 ram = (u64)totalram_pages() << PAGE_SHIFT;
+	u64 ram_gb = (ram + SZ_1G - 1) >> 30;
+
+	return ram_gb << 29;
+}
+
 static ssize_t disksize_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t len)
 {
-	u64 disksize;
+	u64 disksize, max_disksize;
 	struct zcomp *comp;
 	struct zram *zram = dev_to_zram(dev);
 	int err;
 	u32 prio;
 
-	if (zram_size != 0)
-		disksize = zram_size;
+	max_disksize = zram_max_disksize();
 
-	else
-		disksize = (u64)SZ_1G * 2;
+	if (zram_size != 0) {
+		/* Explicit zram.resize= choice (installer): honoured as given. */
+		disksize = zram_size;
+		if (disksize > max_disksize)
+			pr_warn("zram: %llu MB is more than half of RAM (%llu MB), using it because zram.resize was set\n",
+				disksize >> 20, max_disksize >> 20);
+	} else {
+		/* Default: 2 GB, but never more than half of RAM. */
+		disksize = min_t(u64, (u64)SZ_1G * 2, max_disksize);
+	}
 
 	down_write(&zram->init_lock);
 	if (init_done(zram)) {

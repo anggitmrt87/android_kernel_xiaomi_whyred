@@ -821,6 +821,10 @@ static inline u64 calc_delta_fair_bore(u64 delta, struct sched_entity *se)
 	if (!entity_is_task(se))
 		return delta;
 	score = bore_apply_score(task_of(se));
+	/*
+	 * One score step costs as much as one nice level (about 1.25x), so the
+	 * table is indexed from nice 0. A score of 0 charges plain vruntime.
+	 */
 	if (score)
 		delta = bore_penalize(delta, score);
 	return delta;
@@ -3101,15 +3105,10 @@ static void reweight_entity(struct cfs_rq *cfs_rq, struct sched_entity *se,
 		{
 			u64 avruntime;
 
-			/*
-			 * se must not be part of the average it is reweighted
-			 * against. Non-current entities are removed from the
-			 * tree first; current is not in the stored sum and
-			 * avg_vruntime_skip() does not add it back.
-			 */
+			/* Lag is measured against an average that includes se */
+			avruntime = avg_vruntime(cfs_rq);
 			if (cfs_rq->curr != se)
 				__dequeue_entity(cfs_rq, se);
-			avruntime = avg_vruntime_skip(cfs_rq, se, false);
 			reweight_eevdf(se, avruntime, weight);
 		}
 #endif
@@ -8818,8 +8817,6 @@ static int
 wakeup_preempt_entity(struct sched_entity *curr, struct sched_entity *se)
 {
 	s64 gran, vdiff = curr->vruntime - se->vruntime;
-
-	bore_wakeup_backstep(&vdiff, curr);
 
 	if (vdiff <= 0)
 		return -1;

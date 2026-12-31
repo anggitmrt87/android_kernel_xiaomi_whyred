@@ -2,6 +2,7 @@
 /* Copyright (c) 2016-2020 The Linux Foundation. All rights reserved.
  */
 
+#include <linux/xiaomi_board.h>
 #include <linux/device.h>
 #include <linux/regmap.h>
 #include <linux/delay.h>
@@ -2229,23 +2230,39 @@ int smblib_set_prop_batt_status(struct smb_charger *chg,
 }
 
 #ifdef CONFIG_MACH_LONGCHEER
+/* power_supply_get_by_name() takes a reference, so give it back here */
+static void lct_set_parallel_input_suspend(struct smb_charger *chg, int suspend)
+{
+	union power_supply_propval pval = {suspend, };
+	struct power_supply *psy;
+	int rc;
+
+	psy = power_supply_get_by_name("parallel");
+	if (!psy)
+		return;
+
+	rc = power_supply_set_property(psy, POWER_SUPPLY_PROP_INPUT_SUSPEND,
+				       &pval);
+	if (rc < 0)
+		smblib_err(chg, "Couldn't set parallel input suspend=%d rc=%d\n",
+			   suspend, rc);
+	power_supply_put(psy);
+}
+
 int lct_set_prop_input_suspend(struct smb_charger *chg,
 			       const union power_supply_propval *val)
 {
 	int rc = 0;
 	union power_supply_propval pval = {0, };
 
-	pr_err("[%s] val=%d\n", __func__, val->intval);
+	pr_info("[%s] val=%d\n", __func__, val->intval);
 	if (val->intval) {
 		pval.intval = 0;
-		smblib_set_prop_input_suspend(chg, &pval);
+		rc = smblib_set_prop_input_suspend(chg, &pval);
 	} else {
 		pval.intval = 1;
-		chg->pl_psy =  power_supply_get_by_name("parallel");
-		if (chg->pl_psy)
-			power_supply_set_property(chg->pl_psy,
-					POWER_SUPPLY_PROP_INPUT_SUSPEND, &pval);
-		smblib_set_prop_input_suspend(chg, &pval);
+		lct_set_parallel_input_suspend(chg, 1);
+		rc = smblib_set_prop_input_suspend(chg, &pval);
 	}
 	power_supply_changed(chg->batt_psy);
 	return rc;
@@ -2278,21 +2295,22 @@ int smblib_set_prop_system_temp_level(struct smb_charger *chg,
 	}
 
 	if (lct_backlight_off && !LctIsInCall) {
-#if defined(CONFIG_MACH_XIAOMI_WHYRED)
-		if (((!is_global_version || !is_cn_version) && (val->intval > 2)) || (val->intval > 1))
-#elif defined(CONFIG_MACH_XIAOMI_WAYNE) || defined(CONFIG_MACH_XIAOMI_LAVENDER)
+#if defined(CONFIG_MACH_XIAOMI_WAYNE) || defined(CONFIG_MACH_XIAOMI_LAVENDER)
 		if (val->intval > 2)
-#elif defined(CONFIG_MACH_XIAOMI_TULIP)
-		if (val->intval > 3)
+#else
+		if (board_is_whyred() ?
+		    ((((!is_global_version || !is_cn_version) && (val->intval > 2)) ||
+		      (val->intval > 1))) :
+		    (val->intval > 3))	/* tulip */
 #endif
 			return 0;
 	}
 
 	if (LctIsInCall) {
-#if defined(CONFIG_MACH_XIAOMI_LAVENDER) || defined(CONFIG_MACH_XIAOMI_WHYRED) || defined(CONFIG_MACH_XIAOMI_WAYNE)
+#if defined(CONFIG_MACH_XIAOMI_LAVENDER) || defined(CONFIG_MACH_XIAOMI_WAYNE)
 		if (val->intval != 4)
-#elif defined(CONFIG_MACH_XIAOMI_TULIP)
-		if (val->intval != 5)
+#else
+		if (val->intval != (board_is_tulip() ? 5 : 4))
 #endif
 			return 0;
 	}
@@ -2309,11 +2327,10 @@ int smblib_set_prop_system_temp_level(struct smb_charger *chg,
 #ifdef CONFIG_MACH_LONGCHEER
 	if (!lct_backlight_off && (chg->system_temp_level <= 1))
 		vote(chg->pl_disable_votable, THERMAL_DAEMON_VOTER, false, 0);
-#if defined(CONFIG_MACH_XIAOMI_WHYRED)
-	else if ((is_global_version || is_cn_version) && (chg->system_temp_level <= 2))
-		vote(chg->pl_disable_votable, THERMAL_DAEMON_VOTER, false, 0);
-#elif defined(CONFIG_MACH_XIAOMI_TULIP)
-	else if (chg->system_temp_level <= 2)
+#if defined(CONFIG_MACH_XIAOMI_WHYRED) || defined(CONFIG_MACH_XIAOMI_TULIP)
+	/* tulip: level <= 2; whyred: only on the global/cn variants */
+	else if ((board_is_tulip() || is_global_version || is_cn_version) &&
+		 (chg->system_temp_level <= 2))
 		vote(chg->pl_disable_votable, THERMAL_DAEMON_VOTER, false, 0);
 #endif
 	else
@@ -3032,7 +3049,8 @@ static int smblib_handle_usb_current(struct smb_charger *chg,
 #ifdef CONFIG_FORCE_FAST_CHARGE
 	if (force_fast_charge > 0 &&
 			chg->real_charger_type == POWER_SUPPLY_TYPE_USB) {
-		if (usb_current > 0 && usb_current < USBIN_500MA)
+		/* 25mA or less is a suspend request and has to stay one */
+		if (usb_current > USBIN_25MA && usb_current < USBIN_500MA)
 			usb_current = USBIN_500MA;
 		else if (usb_current >= USBIN_500MA)
 			usb_current = USBIN_900MA;
@@ -3929,9 +3947,6 @@ void smblib_usb_plugin_locked(struct smb_charger *chg)
 	bool vbus_rising;
 	struct smb_irq_data *data;
 	struct storm_watch *wdata;
-#ifdef CONFIG_MACH_LONGCHEER
-	union power_supply_propval pval = {1, };
-#endif
 
 	rc = smblib_read(chg, USBIN_BASE + INT_RT_STS_OFFSET, &stat);
 	if (rc < 0) {
@@ -3957,10 +3972,7 @@ void smblib_usb_plugin_locked(struct smb_charger *chg)
 		if (chg->fcc_stepper_enable)
 			vote(chg->fcc_votable, FCC_STEPPER_VOTER, false, 0);
 #ifdef CONFIG_MACH_LONGCHEER
-		chg->pl_psy =  power_supply_get_by_name("parallel");
-		if (chg->pl_psy)
-			power_supply_set_property(chg->pl_psy,
-					POWER_SUPPLY_PROP_INPUT_SUSPEND, &pval);
+		lct_set_parallel_input_suspend(chg, 1);
 #endif
 		/* Schedule work to enable parallel charger */
 		vote(chg->awake_votable, PL_DELAY_VOTER, true, 0);
@@ -4423,9 +4435,13 @@ static void smblib_handle_apsd_done(struct smb_charger *chg, bool rising)
 			smblib_set_prop_pd_active(chg, &pval);
 			chg->float_rerun_apsd = false;
 		} else if (apsd_result->bit & FLOAT_CHARGER_BIT) {
-#if defined(CONFIG_MACH_XIAOMI_WAYNE) || defined(CONFIG_MACH_XIAOMI_TULIP) || defined(CONFIG_MACH_XIAOMI_LAVENDER)
+#if defined(CONFIG_MACH_XIAOMI_WAYNE) || defined(CONFIG_MACH_XIAOMI_LAVENDER)
 			vote(chg->usb_icl_votable, LEGACY_UNKNOWN_VOTER, true,
 					1000000);
+#elif defined(CONFIG_MACH_XIAOMI_TULIP)
+			/* tulip 1 A; whyred (and anything else) 500 mA */
+			vote(chg->usb_icl_votable, LEGACY_UNKNOWN_VOTER, true,
+					board_is_tulip() ? 1000000 : 500000);
 #else
 			vote(chg->usb_icl_votable, LEGACY_UNKNOWN_VOTER, true,
 					500000);
