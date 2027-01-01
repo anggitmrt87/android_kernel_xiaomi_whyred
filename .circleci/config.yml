@@ -616,7 +616,7 @@ jobs:
               echo "</div>"
             } > notes.md
 
-            gh release create "$TAG" --prerelease --target "$CIRCLE_SHA1" \
+            gh release create "$TAG" --repo "${REPO_SLUG}" --prerelease --target "$CIRCLE_SHA1" \
               --title "${DEFCONFIG} ${DATE} (${SHA}) [M•R•T]" \
               --notes-file notes.md \
               "$ZIP" ${AROMA_ZIP:+"$AROMA_ZIP"} "$IMG" "config-${DEFCONFIG}.txt" sha256sums.txt
