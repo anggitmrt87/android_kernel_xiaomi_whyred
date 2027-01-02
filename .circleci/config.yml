@@ -377,17 +377,17 @@ jobs:
             flash_boot;
             AKEOF
             } > ak3/anykernel.sh
-            ZIP="kernel-${DEFCONFIG}-${SHA}-${DATE}.zip"
-            (cd ak3 && zip -r9 "../$ZIP" . -x '.git*')
-            echo "export ZIP=$ZIP" >> "$BASH_ENV"
+            AK3_ZIP="kernel-${DEFCONFIG}-${SHA}-${DATE}.zip"
+            (cd ak3 && zip -r9 "../$AK3_ZIP" . -x '.git*')
+            echo "export AK3_ZIP=$AK3_ZIP" >> "$BASH_ENV"
             cp out/.config "config-${DEFCONFIG}.txt"
             echo ""
             echo "  ┌───────────────────────  PACKAGE SUMMARY  ───────────────────────┐"
             printf "  │ %-16s : %s\n" "📱 Devices"   "${DEVICES:-<none>}"
             printf "  │ %-16s : %s\n" "🔖 Commit"    "${SHA}"
             printf "  │ %-16s : %s\n" "📅 Date"      "${DATE} (WIB)"
-            printf "  │ %-16s : %s\n" "📦 Zip"       "${ZIP}"
-            printf "  │ %-16s : %s\n" "💾 Size"      "$(du -h "$ZIP" | cut -f1)"
+            printf "  │ %-16s : %s\n" "📦 Zip"       "${AK3_ZIP}"
+            printf "  │ %-16s : %s\n" "💾 Size"      "$(du -h "$AK3_ZIP" | cut -f1)"
             printf "  │ %-16s : %s\n" "⚙️  Config"   "config-${DEFCONFIG}.txt"
             echo "  └─────────────────────────────────────────────────────────────────┘"
 
@@ -405,26 +405,25 @@ jobs:
             # Optional extra zip with OC/UC/UV/zram/energy-model options.
             # Downloads a pinned third-party resource zip — must never
             # fail the build or the normal release.
-            (
-              set -euo pipefail
-              export DEFCONFIG="<< pipeline.parameters.defconfig >>"
-              SHA=$(git rev-parse --short HEAD)
-              AROMA_ZIP="${ZIP%.zip}-aroma.zip"
-              # The generator's default gate is tulip/twolip only, so name the devices
-              # this defconfig is for (a whyred zip must not reject whyred).
-              case "$DEFCONFIG" in
-                bouquet*) AROMA_DEV="tulip twolip whyred"; AROMA_NAME="Redmi Note 6 Pro / Note 5 Pro (Tulip + Whyred)" ;;
-                tulip*)   AROMA_DEV="tulip twolip";        AROMA_NAME="Redmi Note 6 Pro (Tulip)" ;;
-                whyred*)  AROMA_DEV="whyred";              AROMA_NAME="Redmi Note 5 Pro (Whyred)" ;;
-                *) echo "no Aroma device set for $DEFCONFIG" >&2; exit 1 ;;
-              esac
-              bash installer/make-aroma-zip.sh -i "out/arch/arm64/boot/$IMG" \
-                -o "$AROMA_ZIP" -n "SanKernel ${DEFCONFIG} ${SHA}" \
-                -d "$AROMA_DEV" -D "$AROMA_NAME"
-              if [ -f "$AROMA_ZIP" ]; then
-                echo "export AROMA_ZIP=$AROMA_ZIP" >> "$BASH_ENV"
-              fi
-            ) || echo "  ⚠️  Aroma packaging failed (non-fatal, continuing)"
+            export DEFCONFIG="<< pipeline.parameters.defconfig >>"
+            SHA=$(git rev-parse --short HEAD)
+            AROMA_ZIP="${AK3_ZIP%.zip}-aroma.zip"
+            # The generator's default gate is tulip/twolip only, so name the devices
+            # this defconfig is for (a whyred zip must not reject whyred).
+            case "$DEFCONFIG" in
+              bouquet*) AROMA_DEV="tulip twolip whyred"; AROMA_NAME="Redmi Note 6 Pro / Note 5 Pro (Tulip + Whyred)" ;;
+              tulip*)   AROMA_DEV="tulip twolip";        AROMA_NAME="Redmi Note 6 Pro (Tulip)" ;;
+              whyred*)  AROMA_DEV="whyred";              AROMA_NAME="Redmi Note 5 Pro (Whyred)" ;;
+              *) echo "  ⚠️  No Aroma device set for $DEFCONFIG (non-fatal, continuing)" >&2; exit 0 ;;
+            esac
+            if bash installer/make-aroma-zip.sh -i "out/arch/arm64/boot/$IMG" \
+              -o "$AROMA_ZIP" -n "SanKernel ${DEFCONFIG} ${SHA}" \
+              -d "$AROMA_DEV" -D "$AROMA_NAME" \
+              && [ -f "$AROMA_ZIP" ]; then
+              echo "export AROMA_ZIP=$AROMA_ZIP" >> "$BASH_ENV"
+            else
+              echo "  ⚠️  Aroma packaging failed (non-fatal, continuing)"
+            fi
 
       # ─────────────────────────────────────────────────────────────
       #  📤 ARTIFACTS
@@ -434,7 +433,7 @@ jobs:
           command: |
             set -euo pipefail
             mkdir -p artifacts failure-log
-            cp "$ZIP" artifacts/ 2>/dev/null || true
+            cp "$AK3_ZIP" artifacts/ 2>/dev/null || true
             if [ -n "${AROMA_ZIP:-}" ] && [ -f "$AROMA_ZIP" ]; then
               cp "$AROMA_ZIP" artifacts/
             fi
@@ -496,7 +495,7 @@ jobs:
             TIME=$(date +%H:%M)
             TAG="build-${DEFCONFIG}-${DATE}-${SHA}"
             cp "out/arch/arm64/boot/$IMG" "$IMG"
-            sha256sum "$ZIP" ${AROMA_ZIP:+"$AROMA_ZIP"} "$IMG" "config-${DEFCONFIG}.txt" > sha256sums.txt
+            sha256sum "$AK3_ZIP" ${AROMA_ZIP:+"$AROMA_ZIP"} "$IMG" "config-${DEFCONFIG}.txt" > sha256sums.txt
 
             # ── Collect info for the release notes ──────────────────────
             KVER=$(make -s kernelversion 2>/dev/null || echo "unknown")
@@ -512,9 +511,9 @@ jobs:
               KSU_STR="❌ Disabled"
             fi
             if [ -n "${AROMA_ZIP:-}" ]; then
-              STEP3="install \`${ZIP}\` (or \`${AROMA_ZIP}\` for OC/UV/zram options)"
+              STEP3="install \`${AK3_ZIP}\` (or \`${AROMA_ZIP}\` for OC/UV/zram options)"
             else
-              STEP3="install \`${ZIP}\`"
+              STEP3="install \`${AK3_ZIP}\`"
             fi
 
             REPO_SLUG="${CIRCLE_PROJECT_USERNAME}/${CIRCLE_PROJECT_REPONAME}"
@@ -557,7 +556,7 @@ jobs:
               echo ""
               echo "| File | Description |"
               echo "|:-----|:------------|"
-              echo "| 📱 **\`${ZIP}\`** | 🎯 AnyKernel3 — flash in recovery |"
+              echo "| 📱 **\`${AK3_ZIP}\`** | 🎯 AnyKernel3 — flash in recovery |"
               if [ -n "${AROMA_ZIP:-}" ]; then
                 echo "| 🎨 **\`${AROMA_ZIP}\`** | 🎛️ Aroma installer — OC/UC/UV/zram options |"
               fi
@@ -619,7 +618,7 @@ jobs:
             gh release create "$TAG" --repo "${REPO_SLUG}" --prerelease --target "$CIRCLE_SHA1" \
               --title "${DEFCONFIG} ${DATE} (${SHA}) [M•R•T]" \
               --notes-file notes.md \
-              "$ZIP" ${AROMA_ZIP:+"$AROMA_ZIP"} "$IMG" "config-${DEFCONFIG}.txt" sha256sums.txt
+              "$AK3_ZIP" ${AROMA_ZIP:+"$AROMA_ZIP"} "$IMG" "config-${DEFCONFIG}.txt" sha256sums.txt
 
             echo "  ✅ Release published : ${REPO_URL}/releases/tag/${TAG}"
 

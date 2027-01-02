@@ -19,6 +19,7 @@
 # sha256 below), so no binary blobs live in this repo. Our own anykernel.sh
 # replaces his, and his splash/branding is dropped. Needs: bash, curl (unless -b), unzip, zip, python3, sha256sum.
 set -euo pipefail
+unset ZIP ZIPOPT UNZIP UNZIPOPT
 
 BASE_URL="https://github.com/user-why-red/san_kernel_releases/releases/download/veil-r1.1.104/San-Kernel-Veil-R1.1.104-Tulip.zip"
 BASE_SHA256="95bfe4ec1406d43ae099e8d75017eb6cc938636f9f99a83e420c038e18ccd99e"
